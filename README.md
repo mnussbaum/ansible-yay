@@ -37,7 +37,15 @@ respectively).
 | recurse      | no        | no      | yes/no                | Whether to recursively remove packages. See [pacman module docs][pacman-mod]. |
 | state        | no        | no      | absent/present/latest | Whether the package needs to be installed or updated. |
 | update_cache | no        | no      | yes/no                | Whether or not to refresh the master package lists. This can be run as part of a package installation or as a separate step. |
-| upgrade      | no        | no      | yes/no                | Whether or not to upgrade the whole systemd. |
+| upgrade      | no        | no      | yes/no                | Whether or not to upgrade the whole system. |
+| extra_args   | no        |         |                       | Extra options for `yay -S` when installing or updating named packages, or `pacman -R` when removing them. |
+| update_cache_extra_args | no |     |                       | Extra options for `yay -Sy` when refreshing the package databases. |
+| upgrade_extra_args | no  |         |                       | Extra options for `yay -Su` during a system upgrade. |
+
+Each extra argument string applies only to its own operation. Quote values
+containing spaces as you would in a shell. The module runs commands without
+a shell and leaves package queries unchanged. Upgrade checks account for
+`--ignore` package patterns, but other options can affect the actual result.
 
 ### Examples
 
@@ -56,7 +64,17 @@ respectively).
 
 # Effectively run yay -Syu
 - mnussbaum.ansible_yay.yay: update_cache=yes upgrade=yes
+
+# Skip foo and bar during a system upgrade
+- mnussbaum.ansible_yay.yay:
+    upgrade: true
+    upgrade_extra_args: --ignore foo,bar
+
+# Use a build directory whose name contains spaces
+- mnussbaum.ansible_yay.yay:
+    name: foo
+    extra_args: '--builddir "/tmp/build dir"'
 ```
 
 [yay]: https://github.com/Jguer/yay
-[pacman-mod]: http://docs.ansible.com/pacman_module.html
+[pacman-mod]: https://docs.ansible.com/ansible/latest/collections/community/general/pacman_module.html
