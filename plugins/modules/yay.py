@@ -68,6 +68,27 @@ options:
     type: bool
     default: false
     aliases: [update-cache]
+  extra_args:
+    description:
+      - Extra options for C(yay -S) when installing or updating named packages,
+        or C(pacman -R) when removing them.
+    type: str
+    default: ''
+  update_cache_extra_args:
+    description:
+      - Extra options for C(yay -Sy) when O(update_cache) is enabled.
+    type: str
+    default: ''
+  upgrade_extra_args:
+    description:
+      - Extra options for C(yay -Su) when O(upgrade) is enabled.
+      - Use C(--ignore foo,bar) to skip packages during a system upgrade.
+    type: str
+    default: ''
+notes:
+  - Extra arguments use shell-style quoting and run without a shell.
+    They are not passed to package queries. Upgrade checks account for
+    C(--ignore) but cannot predict the effects of arbitrary options.
 '''
 
 EXAMPLES = r'''
@@ -98,6 +119,16 @@ EXAMPLES = r'''
   mnussbaum.ansible_yay.yay:
     update_cache: true
     upgrade: true
+
+- name: Upgrade the system except for foo and bar
+  mnussbaum.ansible_yay.yay:
+    upgrade: true
+    upgrade_extra_args: --ignore foo,bar
+
+- name: Use a custom build directory when installing foo
+  mnussbaum.ansible_yay.yay:
+    name: foo
+    extra_args: '--builddir "/tmp/build dir"'
 '''
 
 RETURN = r'''
@@ -107,6 +138,13 @@ msg:
   type: str
   sample: Installed 1 package(s).
 '''
+
+
+import os
+import shlex
+from fnmatch import fnmatchcase
+
+from ansible.module_utils.basic import AnsibleModule
 
 
 def yay_in_path(module):
@@ -144,8 +182,9 @@ def get_outdated(module):
       outdated.add(parts[0])
   return outdated
 
-def update_package_db(module):
-  rc, _, stderr = module.run_command('yay -Sy', check_rc=False)
+def update_package_db(module, extra_args):
+  rc, _, stderr = module.run_command(
+      ['yay', '-Sy'] + extra_args, check_rc=False, expand_user_and_vars=False)
 
   if rc == 0 and stderr == '':
     return False, 'Package DB up-to-date'
@@ -154,15 +193,33 @@ def update_package_db(module):
   else:
     module.fail_json(msg='could not update package db: %s' % stderr)
 
-def upgrade(module):
+def upgrade_candidates(stdout, extra_args):
+  # --ignore is a sync option. Apply its package patterns locally instead
+  # of passing sync options to the read-only query.
+  ignored = []
+  args = iter(extra_args)
+  for arg in args:
+    if arg == '--ignore':
+      ignored.extend(next(args, '').split(','))
+    elif arg.startswith('--ignore='):
+      ignored.extend(arg.split('=', 1)[1].split(','))
+  return [pkg for pkg in stdout.splitlines()
+          if pkg and not any(fnmatchcase(pkg, pattern) for pattern in ignored)]
+
+def upgrade(module, extra_args):
   check_rc, check_stdout, check_stderr = module.run_command('yay -Qqu', check_rc=False)
 
-  if check_rc == 0 and check_stderr == '' and module.check_mode:
-    return True, '%s package(s) would be upgraded' % (len(check_stdout.split('\n')) - 1)
-  elif check_rc == 0 and check_stderr == '' and not module.check_mode:
+  if check_rc == 0 and check_stderr == '':
+    candidates = upgrade_candidates(check_stdout, extra_args)
+    if not candidates:
+      return False, 'Nothing to upgrade'
+    if module.check_mode:
+      return True, '%s package(s) would be upgraded' % len(candidates)
+
     upgrade_rc, _, upgrade_stderr = module.run_command(
-      'yay -Su --noconfirm',
+      ['yay', '-Su', '--noconfirm'] + extra_args,
       check_rc=False,
+      expand_user_and_vars=False,
     )
 
     if upgrade_rc == 0:
@@ -186,7 +243,7 @@ def get_sudo_user(module):
 
   if not user:
     rc, stdout, _ = module.run_command('logname', check_rc=True)
-    user = stdout
+    user = stdout.strip()
 
   return user
 
@@ -213,7 +270,7 @@ def check_packages(module, pkgs, state):
   else:
     return False, 'All packages are already %s' % word
 
-def install_packages(module, pkgs, state):
+def install_packages(module, pkgs, state, extra_args):
   installed = get_installed(module)
 
   if state == 'present':
@@ -229,9 +286,9 @@ def install_packages(module, pkgs, state):
     return False, 'All packages were already installed.'
 
   sudo_user = get_sudo_user(module)
-  cmd = 'sudo -u %s yay --noconfirm --needed -S %s' % (sudo_user, ' '.join(targets))
+  cmd = ['sudo', '-u', sudo_user, 'yay', '--noconfirm', '--needed', '-S'] + extra_args + targets
 
-  rc, _, stderr = module.run_command(cmd, check_rc=False)
+  rc, _, stderr = module.run_command(cmd, check_rc=False, expand_user_and_vars=False)
   if rc != 0:
     module.fail_json(msg='Failed to install packages: %s' % stderr)
 
@@ -242,7 +299,7 @@ def install_packages(module, pkgs, state):
   num_changed = len([pkg for pkg in pkgs if installed.get(pkg) != after.get(pkg)])
   return True, 'Installed %s package(s).' % num_changed
 
-def remove_packages(module, pkgs, recurse, state):
+def remove_packages(module, pkgs, recurse, state, extra_args):
   installed = get_installed(module)
   targets = [pkg for pkg in pkgs if pkg in installed]
 
@@ -255,9 +312,9 @@ def remove_packages(module, pkgs, recurse, state):
     arg = 'Rs'
     word = 'recursively remove'
 
-  cmd = 'pacman -%s --noconfirm %s' % (arg, ' '.join(targets))
+  cmd = ['pacman', '-' + arg, '--noconfirm'] + extra_args + targets
 
-  rc, _, stderr = module.run_command(cmd, check_rc=False)
+  rc, _, stderr = module.run_command(cmd, check_rc=False, expand_user_and_vars=False)
   if rc != 0:
     module.fail_json(msg='failed to %s packages because: %s' % (word, stderr))
 
@@ -279,10 +336,22 @@ def main():
           aliases=['update-cache'],
           type='bool',
       ),
+      extra_args   = dict(default='', type='str'),
+      update_cache_extra_args = dict(default='', type='str'),
+      upgrade_extra_args = dict(default='', type='str'),
     ),
     required_one_of = [['name', 'update_cache', 'upgrade']],
     supports_check_mode = True
   )
+
+  p = module.params
+  # Validate all option strings before the first operation can make changes.
+  options = {}
+  for key in ('extra_args', 'update_cache_extra_args', 'upgrade_extra_args'):
+    try:
+      options[key] = shlex.split(p[key] or '')
+    except ValueError as exc:
+      module.fail_json(msg='invalid %s: %s' % (key, exc))
 
   if not yay_in_path(module):
     module.fail_json(msg="could not locate yay executable")
@@ -290,12 +359,10 @@ def main():
   if not pacman_in_path(module):
     module.fail_json(msg="could not locate pacman executable")
 
-  p = module.params
-
   changed = False
   messages = []
   if p["update_cache"] and not module.check_mode:
-    updated, update_message = update_package_db(module)
+    updated, update_message = update_package_db(module, options['update_cache_extra_args'])
     changed = changed or updated
     messages.append(update_message)
 
@@ -304,9 +371,9 @@ def main():
     messages.append('Would have updated the package cache')
 
   if p['upgrade']:
-     upgraded, upgrade_message = upgrade(module)
-     changed = changed or upgraded
-     messages.append(upgrade_message)
+    upgraded, upgrade_message = upgrade(module, options['upgrade_extra_args'])
+    changed = changed or upgraded
+    messages.append(upgrade_message)
 
   if p['name'] and module.check_mode:
     packages_would_change, check_message = check_packages(
@@ -323,6 +390,7 @@ def main():
             module,
             p['name'],
             p['state'],
+            options['extra_args'],
         )
       elif p['state'] == 'absent':
         packages_changed, package_message = remove_packages(
@@ -330,6 +398,7 @@ def main():
             p['name'],
             p['recurse'],
             p['state'],
+            options['extra_args'],
         )
 
       changed = changed or packages_changed
@@ -338,5 +407,5 @@ def main():
   module.exit_json(changed=changed, msg='. '.join(messages))
 
 
-from ansible.module_utils.basic import *
-main()
+if __name__ == '__main__':
+  main()
